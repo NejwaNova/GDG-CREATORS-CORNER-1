@@ -1,13 +1,23 @@
 import type { Story, StoryNavRef, VisitorSuggestion } from './types';
 
 async function request<T>(url: string, options?: RequestInit): Promise<T> {
-  const res = await fetch(url, {
-    credentials: 'include',
-    ...options,
-  });
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      credentials: 'include',
+      ...options,
+    });
+  } catch {
+    throw new Error(
+      'Cannot reach the API. Start the app with npm run dev (or npm start) and open http://localhost:3001'
+    );
+  }
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    throw new Error(data.error || `Request failed (${res.status})`);
+    throw new Error(
+      data.error ||
+        `Request failed (${res.status}). The page loaded without the Node API — run npm run dev and use http://localhost:3001`
+    );
   }
   return data as T;
 }

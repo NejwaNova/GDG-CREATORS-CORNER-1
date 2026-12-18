@@ -269,17 +269,22 @@ app.delete('/api/stories/:id', requireAdmin, (req, res) => {
   res.json({ deleted: true });
 });
 
-// Serve built frontend in production
+// Serve built frontend (dist/ may appear after the watcher starts)
 const distDir = path.join(process.cwd(), 'dist');
-if (fs.existsSync(distDir)) {
-  app.use(express.static(distDir));
-  app.get('/{*splat}', (req, res, next) => {
-    if (req.path.startsWith('/api/') || req.path.startsWith('/uploads/')) {
-      return next();
-    }
-    res.sendFile(path.join(distDir, 'index.html'));
-  });
-}
+app.use(express.static(distDir));
+app.get('/{*splat}', (req, res, next) => {
+  if (req.path.startsWith('/api/') || req.path.startsWith('/uploads/')) {
+    return next();
+  }
+  const indexPath = path.join(distDir, 'index.html');
+  if (!fs.existsSync(indexPath)) {
+    return res
+      .status(503)
+      .type('html')
+      .send('Frontend is not built yet. Run npm run build, or wait for npm run dev.');
+  }
+  res.sendFile(indexPath);
+});
 
 app.use((err, _req, res, _next) => {
   if (err && err.status === 404) {
