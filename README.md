@@ -5,9 +5,9 @@ A permanent, read-only web archive and admin publishing studio for **GDG AASTU's
 ## Features
 
 - **Read-Only Public Archive (`/`)**: Visitors can browse all published guest stories, search by guest/topic/handle, and filter by the 4 monthly rotating themes:
-  1. **Things I Wish I Knew** — what the guest would tell their beginner self
+  1. **Beyond the Screen** — life, habits, and growth outside of coding
   2. **Lessons From the Community** — what they've learned from the people around them
-  3. **Beyond the Screen** — life, habits, and growth outside of coding
+  3. **Things I Wish I Knew** — what the guest would tell their beginner self
   4. **Community Builders' Corner** — how to start, run, and grow communities
 - **Permanent Shareable Guest Pages (`/story/:slug`)**: Every guest gets a dedicated, clean URL featuring their profile photo, role, links, intro, **terminal-style question bars** (carrying over the Telegram code-block style), key takeaways, and prev/next navigation.
 - **Password-Protected Admin Studio (`/admin`)**:

@@ -25,6 +25,20 @@ async function buildCss() {
   fs.writeFileSync(outputPath, result.css, 'utf8');
 }
 
+function copyStaticAssets() {
+  const sourceDir = path.join(ROOT, 'assets');
+  if (!fs.existsSync(sourceDir)) return;
+
+  for (const entry of fs.readdirSync(sourceDir, { withFileTypes: true })) {
+    if (entry.isFile()) {
+      fs.copyFileSync(
+        path.join(sourceDir, entry.name),
+        path.join(ASSETS_DIR, entry.name)
+      );
+    }
+  }
+}
+
 function buildHtml() {
   const html = fs.readFileSync(path.join(ROOT, 'index.html'), 'utf8');
   const updated = html
@@ -42,6 +56,7 @@ function buildHtml() {
 
 async function runBuild() {
   fs.mkdirSync(ASSETS_DIR, { recursive: true });
+  copyStaticAssets();
   buildHtml();
 
   if (isWatch) {

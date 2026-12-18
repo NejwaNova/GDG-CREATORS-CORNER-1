@@ -2,14 +2,14 @@ import type { ThemeId, ThemeMeta } from './types';
 
 export const THEMES: ThemeMeta[] = [
   {
-    id: 'things-i-wish-i-knew',
-    label: 'Things I Wish I Knew',
+    id: 'beyond-the-screen',
+    label: 'Beyond the Screen',
     weekCycle: 1,
-    shortDesc: 'What the guest would tell their beginner self.',
-    accentHex: '#4285F4',
-    badgeClasses: 'bg-blue-50 text-blue-700 border-blue-200',
-    dotClass: 'bg-[#4285F4]',
-    borderHoverClass: 'hover:border-blue-300',
+    shortDesc: 'Life, habits, and growth outside of coding.',
+    accentHex: '#F9AB00',
+    badgeClasses: 'bg-amber-50 text-amber-800 border-amber-200',
+    dotClass: 'bg-[#FBBC04]',
+    borderHoverClass: 'hover:border-amber-300',
   },
   {
     id: 'lessons-from-the-community',
@@ -22,14 +22,14 @@ export const THEMES: ThemeMeta[] = [
     borderHoverClass: 'hover:border-emerald-300',
   },
   {
-    id: 'beyond-the-screen',
-    label: 'Beyond the Screen',
+    id: 'things-i-wish-i-knew',
+    label: 'Things I Wish I Knew',
     weekCycle: 3,
-    shortDesc: 'Life, habits, and growth outside of coding.',
-    accentHex: '#F9AB00',
-    badgeClasses: 'bg-amber-50 text-amber-800 border-amber-200',
-    dotClass: 'bg-[#FBBC04]',
-    borderHoverClass: 'hover:border-amber-300',
+    shortDesc: 'What the guest would tell their beginner self.',
+    accentHex: '#4285F4',
+    badgeClasses: 'bg-blue-50 text-blue-700 border-blue-200',
+    dotClass: 'bg-[#4285F4]',
+    borderHoverClass: 'hover:border-blue-300',
   },
   {
     id: 'community-builders-corner',

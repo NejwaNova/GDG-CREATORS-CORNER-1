@@ -69,15 +69,23 @@ const PRACTICAL_PROMPT_IDEAS = [
   'What habit outside of coding helps you avoid burnout and keep growing?',
 ];
 
+function getThemeForWeek(weekNumber: number): ThemeId {
+  const weekCycle = ((weekNumber - 1) % THEMES.length) + 1;
+  const theme = THEMES.find((entry) => entry.weekCycle === weekCycle);
+  if (!theme) {
+    throw new Error(`No theme is configured for week ${weekCycle}.`);
+  }
+  return theme.id;
+}
+
 function createEmptyDraft(existingStories: Story[]): StoryDraft {
   const maxWeek = existingStories.reduce((max, s) => Math.max(max, s.weekNumber || 0), 0);
   const nextWeek = maxWeek + 1;
-  const rotatingTheme = THEMES[(nextWeek - 1) % THEMES.length].id;
 
   return {
     slug: '',
     weekNumber: nextWeek,
-    theme: rotatingTheme,
+    theme: getThemeForWeek(nextWeek),
     topic: '',
     excerpt: '',
     guestName: '',
@@ -98,7 +106,7 @@ function storyToDraft(story: Story): StoryDraft {
     id: story.id,
     slug: story.slug,
     weekNumber: story.weekNumber,
-    theme: story.theme,
+    theme: getThemeForWeek(story.weekNumber),
     topic: story.topic,
     excerpt: story.excerpt,
     guestName: story.guestName,
@@ -670,12 +678,14 @@ export function AdminPage() {
                   min={1}
                   required
                   value={draft.weekNumber}
-                  onChange={(e) =>
+                  onChange={(e) => {
+                    const weekNumber = Math.max(1, Number.parseInt(e.target.value || '1', 10));
                     setDraft({
                       ...draft,
-                      weekNumber: Math.max(1, Number.parseInt(e.target.value || '1', 10)),
-                    })
-                  }
+                      weekNumber,
+                      theme: getThemeForWeek(weekNumber),
+                    });
+                  }}
                   className="mt-1 w-full rounded-xl border border-slate-200 px-3.5 py-2 text-sm focus:border-slate-400 focus:outline-none"
                 />
               </div>
@@ -689,7 +699,7 @@ export function AdminPage() {
                   onChange={(e) => setDraft({ ...draft, theme: e.target.value as ThemeId })}
                   className="mt-1 w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-sm focus:border-slate-400 focus:outline-none"
                 >
-                  {THEMES.map((t) => (
+                  {THEMES.filter((t) => t.weekCycle === ((draft.weekNumber - 1) % THEMES.length) + 1).map((t) => (
                     <option key={t.id} value={t.id}>
                       Week {t.weekCycle}: {t.label}
                     </option>

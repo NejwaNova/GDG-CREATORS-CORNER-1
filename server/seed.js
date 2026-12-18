@@ -1,10 +1,10 @@
 export const THEMES = [
   {
-    id: 'things-i-wish-i-knew',
-    label: 'Things I Wish I Knew',
+    id: 'beyond-the-screen',
+    label: 'Beyond the Screen',
     weekCycle: 1,
-    shortDesc: 'What the guest would tell their beginner self.',
-    color: 'blue',
+    shortDesc: 'Life, habits, and growth outside of coding.',
+    color: 'yellow',
   },
   {
     id: 'lessons-from-the-community',
@@ -14,11 +14,11 @@ export const THEMES = [
     color: 'green',
   },
   {
-    id: 'beyond-the-screen',
-    label: 'Beyond the Screen',
+    id: 'things-i-wish-i-knew',
+    label: 'Things I Wish I Knew',
     weekCycle: 3,
-    shortDesc: 'Life, habits, and growth outside of coding.',
-    color: 'yellow',
+    shortDesc: 'What the guest would tell their beginner self.',
+    color: 'blue',
   },
   {
     id: 'community-builders-corner',
@@ -34,7 +34,7 @@ export const SEED_STORIES = [
     id: 'seed-week-01',
     slug: 'dawit-tadesse-insa-summer-camp-to-engineer',
     weekNumber: 1,
-    theme: 'things-i-wish-i-knew',
+    theme: 'beyond-the-screen',
     topic: 'From Summer Camp Curiosity to Shipping Production Systems at INSA',
     excerpt:
       'Joining INSA through its summer camp, overcoming imposter syndrome as an AASTU student, and practical rules for winning campus hackathons.',
@@ -127,7 +127,7 @@ export const SEED_STORIES = [
     id: 'seed-week-03',
     slug: 'yonas-hailu-avoiding-semester-burnout',
     weekNumber: 3,
-    theme: 'beyond-the-screen',
+    theme: 'things-i-wish-i-knew',
     topic: 'Protecting Deep Focus, Sleep, and Sanity During Exam & Project Crunch',
     excerpt:
       'Why stepping away from the keyboard, keeping non-tech hobbies, and setting hard cutoff hours made him a stronger engineer.',

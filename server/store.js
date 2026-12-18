@@ -33,13 +33,30 @@ function atomicWriteJson(filePath, data) {
 
 export function readStories() {
   ensureStorage();
+  let parsed;
   try {
-    const raw = fs.readFileSync(STORIES_FILE, 'utf8');
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : [];
+    parsed = JSON.parse(fs.readFileSync(STORIES_FILE, 'utf8'));
   } catch {
     return [];
   }
+
+  if (!Array.isArray(parsed)) return [];
+
+  let changed = false;
+  const stories = parsed.map((story) => {
+    const weekNumber = Number(story.weekNumber);
+    if (!Number.isInteger(weekNumber) || weekNumber < 1) return story;
+
+    const weekCycle = ((weekNumber - 1) % THEMES.length) + 1;
+    const theme = THEMES.find((entry) => entry.weekCycle === weekCycle);
+    if (!theme || story.theme === theme.id) return story;
+
+    changed = true;
+    return { ...story, theme: theme.id };
+  });
+
+  if (changed) atomicWriteJson(STORIES_FILE, stories);
+  return stories;
 }
 
 export function writeStories(stories) {
@@ -72,6 +89,11 @@ export function sanitizeStoryInput(body, existingStories = [], editingId = null)
   const weekNumber = Number.parseInt(body.weekNumber, 10);
   if (Number.isNaN(weekNumber) || weekNumber < 1) {
     return { error: 'Week number must be a positive integer.' };
+  }
+  const weekCycle = ((weekNumber - 1) % THEMES.length) + 1;
+  const scheduledTheme = THEMES.find((entry) => entry.weekCycle === weekCycle);
+  if (!scheduledTheme) {
+    return { error: `No theme is configured for week ${weekCycle}.` };
   }
 
   let baseSlug = slugify(body.slug || `${guestName}-${topic.split(' ').slice(0, 4).join('-')}`);
@@ -109,7 +131,7 @@ export function sanitizeStoryInput(body, existingStories = [], editingId = null)
     data: {
       slug: uniqueSlug,
       weekNumber,
-      theme,
+      theme: scheduledTheme.id,
       topic,
       excerpt: String(body.excerpt || '').trim(),
       guestName,
