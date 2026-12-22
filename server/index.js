@@ -1,5 +1,3 @@
-
-import cors from 'cors';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
@@ -14,16 +12,25 @@ import {
   verifyPassword,
 } from './auth.js';
 import {
-  deleteLocalUploadIfUnused,
-  ensureStorage,
+  createStoryRecord,
+  createSuggestionRecord,
+  deleteImageIfUnused,
+  deleteStoryRecord,
+  deleteSuggestionRecord,
   getUploadsDir,
-  readStories,
-  readSuggestions,
+  initStorage,
+  listStories,
+  listSuggestions,
   sanitizeStoryInput,
   sanitizeSuggestionInput,
-  writeStories,
-  writeSuggestions,
+  updateStoryRecord,
+  updateSuggestionStatusRecord,
 } from './store.js';
+import {
+  getUploadFromMongo,
+  isMongoEnabled,
+  saveUploadToMongo,
+} from './mongo.js';
 import { THEMES } from './seed.js';
 
 try {
@@ -34,21 +41,36 @@ try {
   // .env optional if environment variables are injected externally
 }
 
-ensureStorage();
+const USE_MONGO = isMongoEnabled();
 
 const app = express();
 const PORT = Number(process.env.PORT || 3001);
 
 app.use(express.json({ limit: '2mb' }));
 
-// Serve uploaded guest profile images
-app.use(
-  '/uploads',
-  express.static(getUploadsDir(), {
-    maxAge: '7d',
-    fallthrough: false,
-  })
-);
+// Serve uploaded guest profile images (MongoDB first when enabled, then local disk)
+app.get('/uploads/:filename', async (req, res, next) => {
+  if (USE_MONGO) {
+    try {
+      const file = await getUploadFromMongo(req.params.filename);
+      if (file) {
+        res.setHeader('Content-Type', file.contentType);
+        res.setHeader('Cache-Control', 'public, max-age=604800');
+        return res.send(file.buffer);
+      }
+    } catch (err) {
+      return next(err);
+    }
+  }
+
+  const safeName = path.basename(req.params.filename || '');
+  const filePath = path.join(getUploadsDir(), safeName);
+  if (!safeName || !fs.existsSync(filePath)) {
+    return res.status(404).json({ error: 'Not found.' });
+  }
+  res.setHeader('Cache-Control', 'public, max-age=604800');
+  return res.sendFile(filePath);
+});
 
 // Multer config for guest profile image uploads
 const ALLOWED_MIME_EXT = {
@@ -58,7 +80,7 @@ const ALLOWED_MIME_EXT = {
   'image/gif': '.gif',
 };
 
-const storage = multer.diskStorage({
+const diskStorage = multer.diskStorage({
   destination: (_req, _file, cb) => {
     cb(null, getUploadsDir());
   },
@@ -70,7 +92,7 @@ const storage = multer.diskStorage({
 });
 
 const upload = multer({
-  storage,
+  storage: USE_MONGO ? multer.memoryStorage() : diskStorage,
   limits: { fileSize: 5 * 1024 * 1024 },
   fileFilter: (_req, file, cb) => {
     if (!ALLOWED_MIME_EXT[file.mimetype]) {
@@ -80,7 +102,14 @@ const upload = multer({
   },
 });
 
-// --- Auth routes ---
+// --- Health & Auth routes ---
+app.get('/api/health', (_req, res) => {
+  res.json({
+    ok: true,
+    storage: USE_MONGO ? 'mongodb' : 'json',
+  });
+});
+
 app.get('/api/auth/me', (req, res) => {
   res.json({ authenticated: isAuthenticated(req) });
 });
@@ -105,9 +134,9 @@ app.get('/api/themes', (_req, res) => {
   res.json({ themes: THEMES });
 });
 
-app.get('/api/stories', (req, res) => {
+app.get('/api/stories', async (req, res) => {
   const { theme, q } = req.query;
-  let stories = readStories().filter((s) => s.status === 'published');
+  let stories = (await listStories()).filter((s) => s.status === 'published');
 
   if (theme && theme !== 'all') {
     stories = stories.filter((s) => s.theme === theme);
@@ -129,8 +158,8 @@ app.get('/api/stories', (req, res) => {
   res.json({ stories });
 });
 
-app.get('/api/stories/:slug', (req, res) => {
-  const stories = readStories();
+app.get('/api/stories/:slug', async (req, res) => {
+  const stories = await listStories();
   const authed = isAuthenticated(req);
   const story = stories.find(
     (s) => s.slug === req.params.slug && (s.status === 'published' || authed)
@@ -150,90 +179,99 @@ app.get('/api/stories/:slug', (req, res) => {
 });
 
 // Public visitor suggestions (recommend a creator / suggest questions)
-app.post('/api/suggestions', (req, res) => {
+app.post('/api/suggestions', async (req, res) => {
   const result = sanitizeSuggestionInput(req.body);
   if (result.error) {
     return res.status(400).json({ error: result.error });
   }
-  const suggestions = readSuggestions();
-  const created = {
+  const created = await createSuggestionRecord({
     id: `sug-${crypto.randomUUID()}`,
     ...result.data,
     createdAt: new Date().toISOString(),
-  };
-  suggestions.unshift(created);
-  writeSuggestions(suggestions);
+  });
   res.status(201).json({ submitted: true, id: created.id });
 });
 
 // --- Admin-only routes ---
-app.get('/api/admin/suggestions', requireAdmin, (_req, res) => {
-  const suggestions = readSuggestions().sort((a, b) =>
+app.get('/api/admin/suggestions', requireAdmin, async (_req, res) => {
+  const suggestions = (await listSuggestions()).sort((a, b) =>
     b.createdAt.localeCompare(a.createdAt)
   );
   res.json({ suggestions });
 });
 
-app.patch('/api/admin/suggestions/:id', requireAdmin, (req, res) => {
-  const suggestions = readSuggestions();
-  const idx = suggestions.findIndex((s) => s.id === req.params.id);
-  if (idx === -1) {
+app.patch('/api/admin/suggestions/:id', requireAdmin, async (req, res) => {
+  const nextStatus = req.body?.status === 'reviewed' ? 'reviewed' : 'new';
+  const updated = await updateSuggestionStatusRecord(req.params.id, nextStatus);
+  if (!updated) {
     return res.status(404).json({ error: 'Suggestion not found.' });
   }
-  const nextStatus = req.body?.status === 'reviewed' ? 'reviewed' : 'new';
-  suggestions[idx] = { ...suggestions[idx], status: nextStatus };
-  writeSuggestions(suggestions);
-  res.json({ suggestion: suggestions[idx] });
+  res.json({ suggestion: updated });
 });
 
-app.delete('/api/admin/suggestions/:id', requireAdmin, (req, res) => {
-  const suggestions = readSuggestions();
-  const exists = suggestions.some((s) => s.id === req.params.id);
-  if (!exists) {
+app.delete('/api/admin/suggestions/:id', requireAdmin, async (req, res) => {
+  const deleted = await deleteSuggestionRecord(req.params.id);
+  if (!deleted) {
     return res.status(404).json({ error: 'Suggestion not found.' });
   }
-  writeSuggestions(suggestions.filter((s) => s.id !== req.params.id));
   res.json({ deleted: true });
 });
-app.get('/api/admin/stories', requireAdmin, (_req, res) => {
-  const stories = readStories().sort(
+
+app.get('/api/admin/stories', requireAdmin, async (_req, res) => {
+  const stories = (await listStories()).sort(
     (a, b) => b.weekNumber - a.weekNumber || b.updatedAt.localeCompare(a.updatedAt)
   );
   res.json({ stories });
 });
 
 app.post('/api/upload', requireAdmin, (req, res) => {
-  upload.single('image')(req, res, (err) => {
+  upload.single('image')(req, res, async (err) => {
     if (err) {
       return res.status(400).json({ error: err.message || 'Image upload failed.' });
     }
     if (!req.file) {
       return res.status(400).json({ error: 'No image file provided.' });
     }
+
+    if (USE_MONGO) {
+      try {
+        const ext = ALLOWED_MIME_EXT[req.file.mimetype] || '.jpg';
+        const url = await saveUploadToMongo(
+          req.file.buffer,
+          req.file.mimetype,
+          ext
+        );
+        return res.status(201).json({ url });
+      } catch (uploadErr) {
+        console.error(uploadErr);
+        return res.status(500).json({
+          error: uploadErr instanceof Error ? uploadErr.message : 'Image upload failed.',
+        });
+      }
+    }
+
     res.status(201).json({ url: `/uploads/${req.file.filename}` });
   });
 });
 
-app.post('/api/stories', requireAdmin, (req, res) => {
-  const stories = readStories();
+app.post('/api/stories', requireAdmin, async (req, res) => {
+  const stories = await listStories();
   const result = sanitizeStoryInput(req.body, stories);
   if (result.error) {
     return res.status(400).json({ error: result.error });
   }
   const now = new Date().toISOString();
-  const created = {
+  const created = await createStoryRecord({
     id: `story-${crypto.randomUUID()}`,
     ...result.data,
     createdAt: now,
     updatedAt: now,
-  };
-  stories.push(created);
-  writeStories(stories);
+  });
   res.status(201).json({ story: created });
 });
 
-app.put('/api/stories/:id', requireAdmin, (req, res) => {
-  const stories = readStories();
+app.put('/api/stories/:id', requireAdmin, async (req, res) => {
+  const stories = await listStories();
   const index = stories.findIndex((s) => s.id === req.params.id);
   if (index === -1) {
     return res.status(404).json({ error: 'Story not found.' });
@@ -244,30 +282,30 @@ app.put('/api/stories/:id', requireAdmin, (req, res) => {
     return res.status(400).json({ error: result.error });
   }
 
-  const updated = {
+  const nextStory = {
     ...existing,
     ...result.data,
     updatedAt: new Date().toISOString(),
   };
-  stories[index] = updated;
-  writeStories(stories);
+  const updated = await updateStoryRecord(existing.id, nextStory);
+  if (!updated) {
+    return res.status(404).json({ error: 'Story not found.' });
+  }
 
   if (existing.profileImage && existing.profileImage !== updated.profileImage) {
-    deleteLocalUploadIfUnused(existing.profileImage, stories);
+    const remainingStories = stories.map((s) => (s.id === updated.id ? updated : s));
+    await deleteImageIfUnused(existing.profileImage, remainingStories);
   }
 
   res.json({ story: updated });
 });
 
-app.delete('/api/stories/:id', requireAdmin, (req, res) => {
-  const stories = readStories();
-  const target = stories.find((s) => s.id === req.params.id);
-  if (!target) {
+app.delete('/api/stories/:id', requireAdmin, async (req, res) => {
+  const result = await deleteStoryRecord(req.params.id);
+  if (!result) {
     return res.status(404).json({ error: 'Story not found.' });
   }
-  const remaining = stories.filter((s) => s.id !== req.params.id);
-  writeStories(remaining);
-  deleteLocalUploadIfUnused(target.profileImage, remaining);
+  await deleteImageIfUnused(result.target.profileImage, result.remaining);
   res.json({ deleted: true });
 });
 
@@ -292,10 +330,22 @@ app.use((err, _req, res, _next) => {
   if (err && err.status === 404) {
     return res.status(404).json({ error: 'Not found.' });
   }
+  console.error('Server error:', err);
   res.status(500).json({ error: 'Internal server error.' });
 });
 
-app.listen(PORT, () => {
-  console.log(`GDG AASTU Creator's Corner server listening on http://localhost:${PORT}`);
-});
+async function start() {
+  const mode = await initStorage();
+  app.listen(PORT, '0.0.0.0', () => {
+    const label =
+      mode === 'mongodb'
+        ? 'MongoDB (persistent)'
+        : 'JSON files (persistent only with DATA_DIR disk)';
+    console.log(`GDG AASTU Creator's Corner server listening on http://localhost:${PORT} [${label}]`);
+  });
+}
 
+start().catch((err) => {
+  console.error('Failed to start server:', err?.message || err);
+  process.exit(1);
+});

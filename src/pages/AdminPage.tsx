@@ -623,7 +623,7 @@ export function AdminPage() {
                 </div>
 
                 <p className="text-[11px] text-slate-500">
-                  JPG, PNG, WebP or GIF up to 5 MB. Stored locally on the server.
+                  JPG, PNG, WebP or GIF up to 5 MB. Saved permanently when MongoDB or a persistent disk is configured.
                 </p>
 
                 <div className="w-full text-left">

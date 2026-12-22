@@ -2,27 +2,60 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { SEED_STORIES, THEMES } from './seed.js';
+import {
+  deleteUploadFromMongo,
+  ensureMongoSeeded,
+  getDb,
+  isMongoEnabled,
+  stripMongoId,
+} from './mongo.js';
 
-const ROOT_DIR = process.cwd();
-const DATA_DIR = path.join(ROOT_DIR, 'data');
-const UPLOADS_DIR = path.join(DATA_DIR, 'uploads');
-const STORIES_FILE = path.join(DATA_DIR, 'stories.json');
-const SUGGESTIONS_FILE = path.join(DATA_DIR, 'suggestions.json');
+function getDataDir() {
+  const custom = String(process.env.DATA_DIR || '').trim();
+  return custom ? path.resolve(custom) : path.join(process.cwd(), 'data');
+}
 
-export function ensureStorage() {
-  fs.mkdirSync(DATA_DIR, { recursive: true });
-  fs.mkdirSync(UPLOADS_DIR, { recursive: true });
-  if (!fs.existsSync(STORIES_FILE)) {
-    atomicWriteJson(STORIES_FILE, SEED_STORIES);
-  }
-  if (!fs.existsSync(SUGGESTIONS_FILE)) {
-    atomicWriteJson(SUGGESTIONS_FILE, []);
-  }
+function getStoriesFile() {
+  return path.join(getDataDir(), 'stories.json');
+}
+
+function getSuggestionsFile() {
+  return path.join(getDataDir(), 'suggestions.json');
 }
 
 export function getUploadsDir() {
+  const uploadsDir = path.join(getDataDir(), 'uploads');
+  fs.mkdirSync(uploadsDir, { recursive: true });
+  return uploadsDir;
+}
+
+export function ensureStorage() {
+  const dataDir = getDataDir();
+  const uploadsDir = path.join(dataDir, 'uploads');
+  const storiesFile = getStoriesFile();
+  const suggestionsFile = getSuggestionsFile();
+
+  fs.mkdirSync(dataDir, { recursive: true });
+  fs.mkdirSync(uploadsDir, { recursive: true });
+
+  if (!fs.existsSync(storiesFile)) {
+    atomicWriteJson(storiesFile, SEED_STORIES);
+  }
+  if (!fs.existsSync(suggestionsFile)) {
+    atomicWriteJson(suggestionsFile, []);
+  }
+}
+
+export async function initStorage() {
+  if (isMongoEnabled()) {
+    const localStories = readBundledSeedStories();
+    const localSuggestions = readBundledSuggestions();
+    await ensureMongoSeeded(localStories, localSuggestions);
+    return 'mongodb';
+  }
+
   ensureStorage();
-  return UPLOADS_DIR;
+  return 'json';
 }
 
 function atomicWriteJson(filePath, data) {
@@ -31,11 +64,53 @@ function atomicWriteJson(filePath, data) {
   fs.renameSync(tempPath, filePath);
 }
 
+function normalizeStoryTheme(story) {
+  const weekNumber = Number(story.weekNumber);
+  if (!Number.isInteger(weekNumber) || weekNumber < 1) {
+    return { story, changed: false };
+  }
+
+  const weekCycle = ((weekNumber - 1) % THEMES.length) + 1;
+  const theme = THEMES.find((entry) => entry.weekCycle === weekCycle);
+  if (!theme || story.theme === theme.id) {
+    return { story, changed: false };
+  }
+
+  return { story: { ...story, theme: theme.id }, changed: true };
+}
+
+function readBundledSeedStories() {
+  const filePath = getStoriesFile();
+  if (fs.existsSync(filePath)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        return parsed.map((raw) => normalizeStoryTheme(raw).story);
+      }
+    } catch {
+      // Fallback to built-in seed stories
+    }
+  }
+  return SEED_STORIES.map((raw) => normalizeStoryTheme(raw).story);
+}
+
+function readBundledSuggestions() {
+  const filePath = getSuggestionsFile();
+  if (!fs.existsSync(filePath)) return [];
+  try {
+    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
 export function readStories() {
   ensureStorage();
+  const storiesFile = getStoriesFile();
   let parsed;
   try {
-    parsed = JSON.parse(fs.readFileSync(STORIES_FILE, 'utf8'));
+    parsed = JSON.parse(fs.readFileSync(storiesFile, 'utf8'));
   } catch {
     return [];
   }
@@ -43,25 +118,88 @@ export function readStories() {
   if (!Array.isArray(parsed)) return [];
 
   let changed = false;
-  const stories = parsed.map((story) => {
-    const weekNumber = Number(story.weekNumber);
-    if (!Number.isInteger(weekNumber) || weekNumber < 1) return story;
-
-    const weekCycle = ((weekNumber - 1) % THEMES.length) + 1;
-    const theme = THEMES.find((entry) => entry.weekCycle === weekCycle);
-    if (!theme || story.theme === theme.id) return story;
-
-    changed = true;
-    return { ...story, theme: theme.id };
+  const stories = parsed.map((raw) => {
+    const result = normalizeStoryTheme(raw);
+    if (result.changed) changed = true;
+    return result.story;
   });
 
-  if (changed) atomicWriteJson(STORIES_FILE, stories);
+  if (changed) atomicWriteJson(storiesFile, stories);
   return stories;
 }
 
 export function writeStories(stories) {
   ensureStorage();
-  atomicWriteJson(STORIES_FILE, stories);
+  atomicWriteJson(getStoriesFile(), stories);
+}
+
+export async function listStories() {
+  if (!isMongoEnabled()) {
+    return readStories();
+  }
+
+  const db = await getDb();
+  const docs = await db
+    .collection('stories')
+    .find({})
+    .sort({ weekNumber: -1, updatedAt: -1 })
+    .toArray();
+
+  return docs.map((doc) => normalizeStoryTheme(stripMongoId(doc)).story);
+}
+
+export async function createStoryRecord(story) {
+  if (!isMongoEnabled()) {
+    const stories = readStories();
+    stories.push(story);
+    writeStories(stories);
+    return story;
+  }
+
+  const db = await getDb();
+  await db.collection('stories').insertOne({ _id: story.id, ...story });
+  return story;
+}
+
+export async function updateStoryRecord(id, story) {
+  if (!isMongoEnabled()) {
+    const stories = readStories();
+    const index = stories.findIndex((s) => s.id === id);
+    if (index === -1) return null;
+    stories[index] = story;
+    writeStories(stories);
+    return story;
+  }
+
+  const db = await getDb();
+  const result = await db
+    .collection('stories')
+    .replaceOne({ _id: id }, { _id: id, ...story });
+
+  if (result.matchedCount === 0) return null;
+  return story;
+}
+
+export async function deleteStoryRecord(id) {
+  if (!isMongoEnabled()) {
+    const stories = readStories();
+    const target = stories.find((s) => s.id === id);
+    if (!target) return null;
+    const remaining = stories.filter((s) => s.id !== id);
+    writeStories(remaining);
+    return { target, remaining };
+  }
+
+  const db = await getDb();
+  const existingStories = await listStories();
+  const target = existingStories.find((s) => s.id === id);
+  if (!target) return null;
+
+  await db.collection('stories').deleteOne({ _id: id });
+  return {
+    target,
+    remaining: existingStories.filter((s) => s.id !== id),
+  };
 }
 
 export function slugify(text) {
@@ -169,10 +307,23 @@ export function deleteLocalUploadIfUnused(imageUrl, stories) {
   }
 }
 
+export async function deleteImageIfUnused(imageUrl, stories) {
+  if (!imageUrl || !imageUrl.startsWith('/uploads/')) return;
+  const stillUsed = stories.some((s) => s.profileImage === imageUrl);
+  if (stillUsed) return;
+
+  if (isMongoEnabled()) {
+    await deleteUploadFromMongo(imageUrl);
+    return;
+  }
+
+  deleteLocalUploadIfUnused(imageUrl, stories);
+}
+
 export function readSuggestions() {
   ensureStorage();
   try {
-    const raw = fs.readFileSync(SUGGESTIONS_FILE, 'utf8');
+    const raw = fs.readFileSync(getSuggestionsFile(), 'utf8');
     const parsed = JSON.parse(raw);
     return Array.isArray(parsed) ? parsed : [];
   } catch {
@@ -182,7 +333,71 @@ export function readSuggestions() {
 
 export function writeSuggestions(suggestions) {
   ensureStorage();
-  atomicWriteJson(SUGGESTIONS_FILE, suggestions);
+  atomicWriteJson(getSuggestionsFile(), suggestions);
+}
+
+export async function listSuggestions() {
+  if (!isMongoEnabled()) {
+    return readSuggestions();
+  }
+
+  const db = await getDb();
+  const docs = await db
+    .collection('suggestions')
+    .find({})
+    .sort({ createdAt: -1 })
+    .toArray();
+
+  return docs.map(stripMongoId);
+}
+
+export async function createSuggestionRecord(suggestion) {
+  if (!isMongoEnabled()) {
+    const suggestions = readSuggestions();
+    suggestions.unshift(suggestion);
+    writeSuggestions(suggestions);
+    return suggestion;
+  }
+
+  const db = await getDb();
+  await db.collection('suggestions').insertOne({ _id: suggestion.id, ...suggestion });
+  return suggestion;
+}
+
+export async function updateSuggestionStatusRecord(id, nextStatus) {
+  if (!isMongoEnabled()) {
+    const suggestions = readSuggestions();
+    const idx = suggestions.findIndex((s) => s.id === id);
+    if (idx === -1) return null;
+    suggestions[idx] = { ...suggestions[idx], status: nextStatus };
+    writeSuggestions(suggestions);
+    return suggestions[idx];
+  }
+
+  const db = await getDb();
+  const updated = await db
+    .collection('suggestions')
+    .findOneAndUpdate(
+      { _id: id },
+      { $set: { status: nextStatus } },
+      { returnDocument: 'after' }
+    );
+
+  return stripMongoId(updated);
+}
+
+export async function deleteSuggestionRecord(id) {
+  if (!isMongoEnabled()) {
+    const suggestions = readSuggestions();
+    const exists = suggestions.some((s) => s.id === id);
+    if (!exists) return false;
+    writeSuggestions(suggestions.filter((s) => s.id !== id));
+    return true;
+  }
+
+  const db = await getDb();
+  const result = await db.collection('suggestions').deleteOne({ _id: id });
+  return result.deletedCount > 0;
 }
 
 export function sanitizeSuggestionInput(body) {
@@ -229,4 +444,3 @@ export function sanitizeSuggestionInput(body) {
     },
   };
 }
-
