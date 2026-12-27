@@ -56,8 +56,22 @@ function createSyncError(message, statusCode = 502) {
   return err;
 }
 
+function extractGitHubMessage(detail) {
+  if (!detail) return '';
+  try {
+    const parsed = JSON.parse(detail);
+    if (parsed && typeof parsed.message === 'string') {
+      return parsed.message.trim();
+    }
+  } catch {
+    // Non-JSON response body
+  }
+  return String(detail).trim().slice(0, 180);
+}
+
 function formatGitHubFailure(status, detail, { repo, branch, repoPath }) {
-  const lower = String(detail || '').toLowerCase();
+  const ghMessage = extractGitHubMessage(detail);
+  const lower = `${ghMessage} ${String(detail || '')}`.toLowerCase();
   if (status === 401) {
     return createSyncError(
       'GitHub sync failed (401): Your GITHUB_TOKEN is invalid or expired.',
@@ -67,12 +81,12 @@ function formatGitHubFailure(status, detail, { repo, branch, repoPath }) {
   if (status === 403 || status === 404) {
     if (lower.includes('resource not accessible') || lower.includes('permission')) {
       return createSyncError(
-        `GitHub sync failed (${status}): Token does not have Contents Read & Write permission for ${repo}.`,
+        `GitHub sync failed (${status}): ${ghMessage || 'Resource not accessible'} for ${repo}. Make sure "${repo}" is included under Repository access with Contents: Read & Write (or use a Classic PAT with the "repo" scope).`,
         502
       );
     }
     return createSyncError(
-      `GitHub sync failed (${status}): Could not access ${repo} on branch "${branch}" (${repoPath}). Check GITHUB_REPO, GITHUB_BRANCH, and that your token has Contents: Read & Write permission for this repo.`,
+      `GitHub sync failed (${status}): ${ghMessage || `Could not access ${repo} on branch "${branch}" (${repoPath})`}. Check GITHUB_REPO, GITHUB_BRANCH, and token permissions.`,
       502
     );
   }
@@ -213,13 +227,38 @@ export async function checkGitHubConnection() {
   if (!isGitHubSyncEnabled()) return null;
   const { token, repo, branch } = getGitHubConfig();
   try {
-    const res = await fetch(
-      `https://api.github.com/repos/${repo}/branches/${encodeURIComponent(branch)}`,
-      { headers: apiHeaders(token), cache: 'no-store' }
-    );
-    if (!res.ok) {
-      const detail = await res.text().catch(() => '');
-      const err = formatGitHubFailure(res.status, detail, {
+    const [repoRes, branchRes] = await Promise.all([
+      fetch(`https://api.github.com/repos/${repo}`, {
+        headers: apiHeaders(token),
+        cache: 'no-store',
+      }),
+      fetch(
+        `https://api.github.com/repos/${repo}/branches/${encodeURIComponent(branch)}`,
+        { headers: apiHeaders(token), cache: 'no-store' }
+      ),
+    ]);
+
+    if (!repoRes.ok) {
+      const detail = await repoRes.text().catch(() => '');
+      const err = formatGitHubFailure(repoRes.status, detail, {
+        repo,
+        branch,
+        repoPath: 'data/stories.json',
+      });
+      return { ok: false, error: err.message };
+    }
+
+    const repoData = await repoRes.json().catch(() => null);
+    if (repoData?.permissions && repoData.permissions.push === false) {
+      return {
+        ok: false,
+        error: `GitHub sync failed (403): Token only has read access to ${repo}. Grant Contents: Read & Write (or use a Classic PAT with the "repo" scope).`,
+      };
+    }
+
+    if (!branchRes.ok) {
+      const detail = await branchRes.text().catch(() => '');
+      const err = formatGitHubFailure(branchRes.status, detail, {
         repo,
         branch,
         repoPath: 'data/stories.json',
