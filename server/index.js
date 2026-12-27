@@ -19,6 +19,7 @@ import {
   deleteSuggestionRecord,
   getStorageInfo,
   getUploadsDir,
+  getVerifiedStorageInfo,
   initStorage,
   listStories,
   listSuggestions,
@@ -108,8 +109,9 @@ const upload = multer({
 });
 
 // --- Health & Auth routes ---
-app.get('/api/health', async (_req, res) => {
-  const info = getStorageInfo();
+app.get('/api/health', async (req, res) => {
+  const verify = req.query.verify === '1';
+  const info = verify ? await getVerifiedStorageInfo() : getStorageInfo();
   const gitStatus =
     info.storage === 'local-json' ? await getGitPublishStatus() : null;
   res.json({
@@ -420,7 +422,10 @@ app.use((err, _req, res, _next) => {
     return res.status(404).json({ error: 'Not found.' });
   }
   console.error('Server error:', err);
-  res.status(500).json({ error: 'Internal server error.' });
+  const status = Number(err?.statusCode || err?.status || 500);
+  const message =
+    err?.expose && err?.message ? err.message : 'Internal server error.';
+  res.status(status).json({ error: message });
 });
 
 async function start() {

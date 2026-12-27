@@ -36,8 +36,8 @@ function isLocalNewer(archive: LocalArchive | null, serverStamp: string): archiv
   return Boolean(archive && archive.savedAt > serverStamp);
 }
 
-export async function fetchHealth(): Promise<StorageHealth> {
-  return request<StorageHealth>('/api/health');
+export async function fetchHealth(verify = false): Promise<StorageHealth> {
+  return request<StorageHealth>(verify ? '/api/health?verify=1' : '/api/health');
 }
 
 export async function publishLocalGit(): Promise<{

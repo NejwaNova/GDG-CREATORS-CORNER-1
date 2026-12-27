@@ -10,6 +10,8 @@ import {
   stripMongoId,
 } from './mongo.js';
 import {
+  checkGitHubConnection,
+  getGitHubConfig,
   isGitHubSyncEnabled,
   queueGitHubSync,
   syncLocalFileFromGitHub,
@@ -67,12 +69,16 @@ export function getStorageInfo() {
     };
   }
   if (isGitHubSyncEnabled()) {
+    const { repo, branch } = getGitHubConfig();
     return {
       storage: 'github-json',
       persistent: true,
-      label: 'GitHub-synced JSON (persistent)',
+      label: `GitHub-synced JSON (${repo}@${branch})`,
     };
   }
+  const hasPartialGitHub =
+    Boolean(String(process.env.GITHUB_TOKEN || '').trim()) ||
+    Boolean(String(process.env.GITHUB_REPO || '').trim());
   const isHostedEphemeral =
     Boolean(process.env.RENDER) ||
     Boolean(process.env.RENDER_SERVICE_ID) ||
@@ -84,6 +90,12 @@ export function getStorageInfo() {
       storage: 'ephemeral-json',
       persistent: false,
       label: 'Temporary container JSON (resets on sleep/restart)',
+      ...(hasPartialGitHub
+        ? {
+            syncError:
+              'GitHub sync is partially configured. Both GITHUB_TOKEN and GITHUB_REPO (owner/repo) must be set in Render Environment.',
+          }
+        : {}),
     };
   }
   return {
@@ -91,6 +103,21 @@ export function getStorageInfo() {
     persistent: true,
     label: 'Local JSON files (data/stories.json)',
   };
+}
+
+export async function getVerifiedStorageInfo() {
+  const info = getStorageInfo();
+  if (info.storage === 'github-json') {
+    const gh = await checkGitHubConnection();
+    if (gh && !gh.ok) {
+      return {
+        ...info,
+        persistent: false,
+        syncError: gh.error,
+      };
+    }
+  }
+  return info;
 }
 
 export async function initStorage() {
@@ -204,12 +231,12 @@ export async function createStoryRecord(story) {
   if (!isMongoEnabled()) {
     const stories = readStories();
     stories.push(story);
-    writeStories(stories);
     await queueGitHubSync(
       'data/stories.json',
       stories,
       `Add story: ${story.guestName} (Week ${story.weekNumber})`
     );
+    writeStories(stories);
     return story;
   }
 
@@ -224,12 +251,12 @@ export async function updateStoryRecord(id, story) {
     const index = stories.findIndex((s) => s.id === id);
     if (index === -1) return null;
     stories[index] = story;
-    writeStories(stories);
     await queueGitHubSync(
       'data/stories.json',
       stories,
       `Update story: ${story.guestName} (${story.status})`
     );
+    writeStories(stories);
     return story;
   }
 
@@ -248,12 +275,12 @@ export async function deleteStoryRecord(id) {
     const target = stories.find((s) => s.id === id);
     if (!target) return null;
     const remaining = stories.filter((s) => s.id !== id);
-    writeStories(remaining);
     await queueGitHubSync(
       'data/stories.json',
       remaining,
       `Delete story: ${target.guestName}`
     );
+    writeStories(remaining);
     return { target, remaining };
   }
 
@@ -526,8 +553,6 @@ export async function replaceArchiveRecords(stories, suggestions, removedSuggest
 
   if (!isMongoEnabled()) {
     const mergedSuggestions = mergeSuggestions(readSuggestions(), suggestions, removed);
-    writeStories(stories);
-    writeSuggestions(mergedSuggestions);
     await queueGitHubSync(
       'data/stories.json',
       stories,
@@ -538,6 +563,8 @@ export async function replaceArchiveRecords(stories, suggestions, removedSuggest
       mergedSuggestions,
       `Sync suggestions (${mergedSuggestions.length} items)`
     );
+    writeStories(stories);
+    writeSuggestions(mergedSuggestions);
     return;
   }
 

@@ -252,7 +252,7 @@ export function AdminPage() {
       const [storyList, suggestionList, health] = await Promise.all([
         fetchAdminStories(),
         fetchAdminSuggestions(),
-        fetchHealth().catch(() => null),
+        fetchHealth(true).catch(() => null),
       ]);
       if (health) setStorageHealth(health);
 
@@ -508,7 +508,7 @@ export function AdminPage() {
     try {
       const res = await publishLocalGit();
       notify(res.message);
-      const health = await fetchHealth().catch(() => null);
+      const health = await fetchHealth(true).catch(() => null);
       if (health) setStorageHealth(health);
     } catch (err) {
       setFormError(err instanceof Error ? err.message : 'Git publish failed.');
@@ -677,13 +677,17 @@ export function AdminPage() {
             )}
             <div className="text-xs leading-relaxed">
               <p className="font-semibold">
-                {!storageHealth.persistent
-                  ? 'Warning: Temporary server folder — edits reset when this hosted server sleeps'
-                  : storageHealth.storage === 'local-json'
-                    ? `Saved locally in folder: ${storageHealth.label}`
-                    : `Persistent storage active: ${storageHealth.label}`}
+                {storageHealth.syncError
+                  ? `Sync issue detected: ${storageHealth.label}`
+                  : !storageHealth.persistent
+                    ? 'Warning: Temporary server folder — edits reset when this hosted server sleeps'
+                    : storageHealth.storage === 'local-json'
+                      ? `Saved locally in folder: ${storageHealth.label}`
+                      : `Persistent storage active: ${storageHealth.label}`}
               </p>
-              {!storageHealth.persistent ? (
+              {storageHealth.syncError ? (
+                <p className="mt-1 text-amber-900">{storageHealth.syncError}</p>
+              ) : !storageHealth.persistent ? (
                 <p className="mt-1 text-amber-900">
                   No database needed! Either edit locally on your computer (
                   <code className="rounded bg-amber-100 px-1 py-0.5 font-mono">npm start</code> →{' '}
@@ -743,6 +747,12 @@ export function AdminPage() {
               Import JSON
             </button>
           </div>
+        </div>
+      )}
+
+      {!draft && formError && (
+        <div className="mt-4 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs font-semibold text-rose-700">
+          {formError}
         </div>
       )}
 

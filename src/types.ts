@@ -76,6 +76,7 @@ export interface StorageHealth {
   storage: 'mongodb' | 'disk' | 'github-json' | 'local-json' | 'ephemeral-json' | string;
   persistent: boolean;
   label: string;
+  syncError?: string;
   canPublishGit?: boolean;
   hasUnpublishedStoryChanges?: boolean;
 }
