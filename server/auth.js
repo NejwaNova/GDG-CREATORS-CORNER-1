@@ -87,8 +87,10 @@ export function requireAdmin(req, res, next) {
   next();
 }
 
-export function setSessionCookie(res, token) {
-  const isProd = process.env.NODE_ENV === 'production';
+export function setSessionCookie(res, token, req) {
+  const isHttps =
+    Boolean(req?.secure) ||
+    String(req?.headers?.['x-forwarded-proto'] || '').split(',')[0].trim() === 'https';
   const attrs = [
     `${COOKIE_NAME}=${encodeURIComponent(token)}`,
     'Path=/',
@@ -96,7 +98,7 @@ export function setSessionCookie(res, token) {
     'SameSite=Lax',
     `Max-Age=${Math.floor(SESSION_TTL_MS / 1000)}`,
   ];
-  if (isProd) attrs.push('Secure');
+  if (isHttps) attrs.push('Secure');
   res.setHeader('Set-Cookie', attrs.join('; '));
 }
 

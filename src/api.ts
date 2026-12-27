@@ -1,4 +1,12 @@
-import type { Story, StoryNavRef, VisitorSuggestion } from './types';
+import type { StorageHealth, Story, StoryNavRef, VisitorSuggestion } from './types';
+import {
+  filterPublishedStories,
+  newestStamp,
+  readArchive,
+  storyFromArchive,
+  writeArchive,
+  type LocalArchive,
+} from './localArchive';
 
 async function request<T>(url: string, options?: RequestInit): Promise<T> {
   let res: Response;
@@ -14,12 +22,91 @@ async function request<T>(url: string, options?: RequestInit): Promise<T> {
   }
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    throw new Error(
+    const error = new Error(
       data.error ||
         `Request failed (${res.status}). The page loaded without the Node API — run npm run dev and use http://localhost:3001`
-    );
+    ) as Error & { payload?: { latestUpdate?: string } };
+    error.payload = data;
+    throw error;
   }
   return data as T;
+}
+
+function isLocalNewer(archive: LocalArchive | null, serverStamp: string): archive is LocalArchive {
+  return Boolean(archive && archive.savedAt > serverStamp);
+}
+
+export async function fetchHealth(): Promise<StorageHealth> {
+  return request<StorageHealth>('/api/health');
+}
+
+export async function publishLocalGit(): Promise<{
+  committed: boolean;
+  pushed: boolean;
+  message: string;
+}> {
+  return request('/api/admin/publish-git', { method: 'POST' });
+}
+
+export async function saveLocalArchive(
+  stories: Story[],
+  suggestions: VisitorSuggestion[],
+  options?: { bump?: boolean; removeSuggestionId?: string }
+): Promise<void> {
+  const previous = await readArchive();
+  const removed = new Set(previous?.removedSuggestionIds || []);
+  if (options?.removeSuggestionId) removed.add(options.removeSuggestionId);
+  const savedAt = options?.bump
+    ? new Date().toISOString()
+    : newestStamp(stories, suggestions) || new Date().toISOString();
+  await writeArchive({
+    savedAt,
+    stories,
+    suggestions,
+    removedSuggestionIds: options?.bump ? [...removed] : [],
+  });
+}
+
+export async function reconcileAdminArchive(
+  serverStories: Story[],
+  serverSuggestions: VisitorSuggestion[],
+  health?: StorageHealth | null
+): Promise<{ stories: Story[]; suggestions: VisitorSuggestion[]; restored: boolean }> {
+  const archive = await readArchive();
+  const serverStamp = newestStamp(serverStories, serverSuggestions);
+
+  // Only auto-restore from browser backup if the server is running in non-persistent
+  // container mode (e.g. Render free tier without MongoDB/GitHub/Disk) and wiped back.
+  if (health && !health.persistent && isLocalNewer(archive, serverStamp)) {
+    const res = await pushArchive(archive);
+    return {
+      stories: res.stories,
+      suggestions: res.suggestions,
+      restored: true,
+    };
+  }
+
+  await saveLocalArchive(serverStories, serverSuggestions);
+  return { stories: serverStories, suggestions: serverSuggestions, restored: false };
+}
+
+export async function pushArchive(archive: {
+  stories: Story[];
+  suggestions: VisitorSuggestion[];
+  removedSuggestionIds?: string[];
+}): Promise<{ stories: Story[]; suggestions: VisitorSuggestion[] }> {
+  return request<{ restored: boolean; stories: Story[]; suggestions: VisitorSuggestion[] }>(
+    '/api/admin/archive',
+    {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        stories: archive.stories,
+        suggestions: archive.suggestions,
+        removedSuggestionIds: archive.removedSuggestionIds || [],
+      }),
+    }
+  );
 }
 
 export async function fetchStories(params?: { theme?: string; q?: string }): Promise<Story[]> {
@@ -27,8 +114,17 @@ export async function fetchStories(params?: { theme?: string; q?: string }): Pro
   if (params?.theme && params.theme !== 'all') sp.set('theme', params.theme);
   if (params?.q && params.q.trim()) sp.set('q', params.q.trim());
   const qs = sp.toString();
-  const data = await request<{ stories: Story[] }>(`/api/stories${qs ? `?${qs}` : ''}`);
-  return data.stories;
+
+  try {
+    const data = await request<{ stories: Story[]; latestUpdate?: string }>(
+      `/api/stories${qs ? `?${qs}` : ''}`
+    );
+    return data.stories;
+  } catch (err) {
+    const archive = await readArchive();
+    if (archive) return filterPublishedStories(archive.stories, params);
+    throw err;
+  }
 }
 
 export async function fetchStoryBySlug(slug: string): Promise<{
@@ -36,7 +132,27 @@ export async function fetchStoryBySlug(slug: string): Promise<{
   prevStory: StoryNavRef | null;
   nextStory: StoryNavRef | null;
 }> {
-  return request(`/api/stories/${encodeURIComponent(slug)}`);
+  try {
+    const data = await request<{
+      story: Story;
+      prevStory: StoryNavRef | null;
+      nextStory: StoryNavRef | null;
+    }>(`/api/stories/${encodeURIComponent(slug)}`);
+    return {
+      story: data.story,
+      prevStory: data.prevStory,
+      nextStory: data.nextStory,
+    };
+  } catch (err) {
+    if (err instanceof Error && err.message.startsWith('Cannot reach the API')) {
+      const archive = await readArchive();
+      if (archive) {
+        const local = storyFromArchive(archive, slug);
+        if (local) return local;
+      }
+    }
+    throw err;
+  }
 }
 
 export async function checkAdminAuth(): Promise<boolean> {
@@ -140,5 +256,3 @@ export async function deleteSuggestion(id: string): Promise<void> {
     method: 'DELETE',
   });
 }
-
-

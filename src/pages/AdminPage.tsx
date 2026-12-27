@@ -1,12 +1,16 @@
 import { useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
+  AlertTriangle,
   ArrowDown,
   ArrowUp,
   Check,
   Copy,
+  Database,
+  Download,
   Edit3,
   ExternalLink,
+  FolderUp,
   HelpCircle,
   ImagePlus,
   Inbox,
@@ -27,14 +31,18 @@ import {
   deleteSuggestion,
   fetchAdminStories,
   fetchAdminSuggestions,
+  fetchHealth,
   loginAdmin,
   logoutAdmin,
+  publishLocalGit,
+  pushArchive,
+  reconcileAdminArchive,
+  saveLocalArchive,
   updateStory,
   updateSuggestionStatus,
-  uploadProfileImage,
 } from '../api';
 import { THEMES, getThemeMeta } from '../themes';
-import type { QAItem, Story, ThemeId, VisitorSuggestion } from '../types';
+import type { QAItem, StorageHealth, Story, ThemeId, VisitorSuggestion } from '../types';
 import { GuestAvatar } from '../components/GuestAvatar';
 import { TerminalQuestionBar } from '../components/TerminalQuestionBar';
 
@@ -68,6 +76,44 @@ const PRACTICAL_PROMPT_IDEAS = [
   'What lesson from peers or a tech community changed how you learn?',
   'What habit outside of coding helps you avoid burnout and keep growing?',
 ];
+
+function readFileAsDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') resolve(reader.result);
+      else reject(new Error('Could not read that image.'));
+    };
+    reader.onerror = () => reject(new Error('Could not read that image.'));
+    reader.readAsDataURL(file);
+  });
+}
+
+async function imageFileToDataUrl(file: File): Promise<string> {
+  if (!file.type.startsWith('image/')) {
+    throw new Error('Only JPG, PNG, WebP, or GIF images are allowed.');
+  }
+  if (file.size > 5 * 1024 * 1024) {
+    throw new Error('Image must be 5 MB or smaller.');
+  }
+  if (file.type === 'image/gif') return readFileAsDataUrl(file);
+
+  try {
+    const bitmap = await createImageBitmap(file);
+    const maxEdge = 960;
+    const scale = Math.min(1, maxEdge / Math.max(bitmap.width, bitmap.height));
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+    canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return readFileAsDataUrl(file);
+    ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+    bitmap.close();
+    return canvas.toDataURL('image/jpeg', 0.82);
+  } catch {
+    return readFileAsDataUrl(file);
+  }
+}
 
 function getThemeForWeek(weekNumber: number): ThemeId {
   const weekCycle = ((weekNumber - 1) % THEMES.length) + 1;
@@ -180,10 +226,12 @@ export function AdminPage() {
 
   const [stories, setStories] = useState<Story[]>([]);
   const [suggestions, setSuggestions] = useState<VisitorSuggestion[]>([]);
+  const [storageHealth, setStorageHealth] = useState<StorageHealth | null>(null);
   const [activeTab, setActiveTab] = useState<'stories' | 'inbox'>('stories');
   const [loadingStories, setLoadingStories] = useState(false);
   const [draft, setDraft] = useState<StoryDraft | null>(null);
   const [saving, setSaving] = useState(false);
+  const [publishingGit, setPublishingGit] = useState(false);
   const [uploadingImage, setUploadingImage] = useState(false);
   const [formError, setFormError] = useState('');
   const [toast, setToast] = useState('');
@@ -191,21 +239,35 @@ export function AdminPage() {
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const importInputRef = useRef<HTMLInputElement | null>(null);
 
   const notify = (msg: string) => {
     setToast(msg);
-    setTimeout(() => setToast(''), 3000);
+    setTimeout(() => setToast(''), 4000);
   };
 
-  const loadStories = async () => {
+  const loadStories = async (options?: { skipReconcile?: boolean }) => {
     setLoadingStories(true);
     try {
-      const [storyList, suggestionList] = await Promise.all([
+      const [storyList, suggestionList, health] = await Promise.all([
         fetchAdminStories(),
         fetchAdminSuggestions(),
+        fetchHealth().catch(() => null),
       ]);
-      setStories(storyList);
-      setSuggestions(suggestionList);
+      if (health) setStorageHealth(health);
+
+      if (options?.skipReconcile) {
+        setStories(storyList);
+        setSuggestions(suggestionList);
+        await saveLocalArchive(storyList, suggestionList, { bump: true });
+      } else {
+        const archive = await reconcileAdminArchive(storyList, suggestionList, health);
+        setStories(archive.stories);
+        setSuggestions(archive.suggestions);
+        if (archive.restored) {
+          notify('Restored your saved creators from browser backup to the server.');
+        }
+      }
     } catch (err) {
       setFormError(err instanceof Error ? err.message : 'Could not load dashboard.');
     } finally {
@@ -251,12 +313,16 @@ export function AdminPage() {
   const handleToggleSuggestion = async (item: VisitorSuggestion) => {
     const nextStatus = item.status === 'new' ? 'reviewed' : 'new';
     const updated = await updateSuggestionStatus(item.id, nextStatus);
-    setSuggestions((prev) => prev.map((s) => (s.id === item.id ? updated : s)));
+    const next = suggestions.map((s) => (s.id === item.id ? updated : s));
+    setSuggestions(next);
+    await saveLocalArchive(stories, next, { bump: true });
   };
 
   const handleDeleteSuggestion = async (item: VisitorSuggestion) => {
     await deleteSuggestion(item.id);
-    setSuggestions((prev) => prev.filter((s) => s.id !== item.id));
+    const next = suggestions.filter((s) => s.id !== item.id);
+    setSuggestions(next);
+    await saveLocalArchive(stories, next, { bump: true, removeSuggestionId: item.id });
     notify('Suggestion removed.');
   };
 
@@ -297,9 +363,9 @@ export function AdminPage() {
     setFormError('');
     setUploadingImage(true);
     try {
-      const url = await uploadProfileImage(file);
+      const url = await imageFileToDataUrl(file);
       setDraft((prev) => (prev ? { ...prev, profileImage: url } : prev));
-      notify('Profile image uploaded.');
+      notify('Photo saved with this story.');
     } catch (err) {
       setFormError(err instanceof Error ? err.message : 'Image upload failed.');
     } finally {
@@ -335,18 +401,43 @@ export function AdminPage() {
       };
 
       if (draft.id) {
-        await updateStory(draft.id, payload);
-        notify('Story updated.');
+        const updated = await updateStory(draft.id, payload);
+        const nextStories = stories.map((s) => (s.id === updated.id ? updated : s));
+        setStories(nextStories);
+        await saveLocalArchive(nextStories, suggestions, { bump: true });
+        notify('Story updated and saved.');
       } else {
-        await createStory(payload);
-        notify('New guest story created.');
+        const created = await createStory(payload);
+        const nextStories = [created, ...stories];
+        setStories(nextStories);
+        await saveLocalArchive(nextStories, suggestions, { bump: true });
+        notify('New guest story published and saved.');
       }
-      await loadStories();
+      await loadStories({ skipReconcile: true });
       setDraft(null);
     } catch (err) {
       setFormError(err instanceof Error ? err.message : 'Save failed.');
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleToggleStoryStatus = async (story: Story) => {
+    setFormError('');
+    const nextStatus = story.status === 'published' ? 'draft' : 'published';
+    try {
+      const updated = await updateStory(story.id, { ...story, status: nextStatus });
+      const nextStories = stories.map((s) => (s.id === updated.id ? updated : s));
+      setStories(nextStories);
+      await saveLocalArchive(nextStories, suggestions, { bump: true });
+      await loadStories({ skipReconcile: true });
+      notify(
+        nextStatus === 'draft'
+          ? `${story.guestName} moved to drafts.`
+          : `${story.guestName} published to visitors.`
+      );
+    } catch (err) {
+      setFormError(err instanceof Error ? err.message : 'Status update failed.');
     }
   };
 
@@ -356,8 +447,74 @@ export function AdminPage() {
     );
     if (!confirmed) return;
     await deleteStory(story.id);
-    await loadStories();
+    const nextStories = stories.filter((s) => s.id !== story.id);
+    setStories(nextStories);
+    await saveLocalArchive(nextStories, suggestions, { bump: true });
+    await loadStories({ skipReconcile: true });
     notify('Story deleted.');
+  };
+
+  const handleDownloadStoriesJson = () => {
+    const blob = new Blob([JSON.stringify(stories, null, 2)], {
+      type: 'application/json',
+    });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = 'stories.json';
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
+    notify('Downloaded stories.json to your device.');
+  };
+
+  const handleImportStoriesJson = async (file: File | undefined) => {
+    if (!file) return;
+    setFormError('');
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text);
+      const importedStories = Array.isArray(parsed)
+        ? parsed
+        : Array.isArray(parsed?.stories)
+          ? parsed.stories
+          : null;
+      if (!importedStories) {
+        throw new Error('Expected a stories.json array of stories.');
+      }
+      const importedSuggestions = Array.isArray(parsed?.suggestions)
+        ? parsed.suggestions
+        : suggestions;
+      const res = await pushArchive({
+        stories: importedStories,
+        suggestions: importedSuggestions,
+      });
+      setStories(res.stories);
+      setSuggestions(res.suggestions);
+      await saveLocalArchive(res.stories, res.suggestions, { bump: true });
+      await loadStories({ skipReconcile: true });
+      notify(`Imported ${res.stories.length} stories to the live site.`);
+    } catch (err) {
+      setFormError(err instanceof Error ? err.message : 'Failed to import JSON.');
+    } finally {
+      if (importInputRef.current) importInputRef.current.value = '';
+    }
+  };
+
+  const handlePublishGit = async () => {
+    setFormError('');
+    setPublishingGit(true);
+    try {
+      const res = await publishLocalGit();
+      notify(res.message);
+      const health = await fetchHealth().catch(() => null);
+      if (health) setStorageHealth(health);
+    } catch (err) {
+      setFormError(err instanceof Error ? err.message : 'Git publish failed.');
+    } finally {
+      setPublishingGit(false);
+    }
   };
 
   const handleCopyTelegram = async (story: Story) => {
@@ -504,6 +661,91 @@ export function AdminPage() {
         </div>
       )}
 
+      {storageHealth && (
+        <div
+          className={`mt-4 flex flex-col gap-3 rounded-2xl border p-4 sm:flex-row sm:items-center sm:justify-between ${
+            storageHealth.persistent
+              ? 'border-slate-200 bg-white text-slate-700'
+              : 'border-amber-300 bg-amber-50 text-amber-950'
+          }`}
+        >
+          <div className="flex items-start gap-3">
+            {storageHealth.persistent ? (
+              <Database className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600" />
+            ) : (
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
+            )}
+            <div className="text-xs leading-relaxed">
+              <p className="font-semibold">
+                {!storageHealth.persistent
+                  ? 'Warning: Temporary server folder — edits reset when this hosted server sleeps'
+                  : storageHealth.storage === 'local-json'
+                    ? `Saved locally in folder: ${storageHealth.label}`
+                    : `Persistent storage active: ${storageHealth.label}`}
+              </p>
+              {!storageHealth.persistent ? (
+                <p className="mt-1 text-amber-900">
+                  No database needed! Either edit locally on your computer (
+                  <code className="rounded bg-amber-100 px-1 py-0.5 font-mono">npm start</code> →{' '}
+                  <code className="rounded bg-amber-100 px-1 py-0.5 font-mono">data/stories.json</code>) and click{' '}
+                  <strong>Publish to Live Site</strong>, or add{' '}
+                  <code className="rounded bg-amber-100 px-1 py-0.5 font-mono">GITHUB_TOKEN</code> +{' '}
+                  <code className="rounded bg-amber-100 px-1 py-0.5 font-mono">GITHUB_REPO</code> in Render Environment so edits here auto-commit to{' '}
+                  <code className="rounded bg-amber-100 px-1 py-0.5 font-mono">data/stories.json</code>.
+                </p>
+              ) : (
+                <p className="mt-0.5 text-slate-500">
+                  {storageHealth.storage === 'local-json'
+                    ? 'Edits are written straight to data/stories.json in your folder. Click "Publish to Live Site" when ready so online visitors see them.'
+                    : 'Every publish, draft toggle, and deletion is saved permanently for all site visitors.'}
+                </p>
+              )}
+            </div>
+          </div>
+
+          <div className="flex shrink-0 flex-wrap items-center gap-2">
+            <input
+              ref={importInputRef}
+              type="file"
+              accept="application/json,.json"
+              className="hidden"
+              onChange={(e) => handleImportStoriesJson(e.target.files?.[0])}
+            />
+            {storageHealth.storage === 'local-json' && storageHealth.canPublishGit && (
+              <button
+                type="button"
+                disabled={publishingGit}
+                onClick={handlePublishGit}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-slate-900 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-60"
+              >
+                <Upload className="h-3.5 w-3.5" />
+                {publishingGit
+                  ? 'Publishing...'
+                  : storageHealth.hasUnpublishedStoryChanges
+                    ? 'Publish to Live Site *'
+                    : 'Publish to Live Site'}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={handleDownloadStoriesJson}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+            >
+              <Download className="h-3.5 w-3.5" />
+              Save stories.json
+            </button>
+            <button
+              type="button"
+              onClick={() => importInputRef.current?.click()}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+            >
+              <FolderUp className="h-3.5 w-3.5" />
+              Import JSON
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Outreach Template Helper */}
       {showOutreach && (
         <div className="mt-6 rounded-2xl border border-slate-200 bg-white p-5 shadow-xs">
@@ -623,7 +865,7 @@ export function AdminPage() {
                 </div>
 
                 <p className="text-[11px] text-slate-500">
-                  JPG, PNG, WebP or GIF up to 5 MB. Saved permanently when MongoDB or a persistent disk is configured.
+                  JPG, PNG, WebP, or GIF up to 5 MB. The photo is saved inside the story on this browser.
                 </p>
 
                 <div className="w-full text-left">
@@ -1116,6 +1358,14 @@ export function AdminPage() {
                           <ExternalLink className="h-3.5 w-3.5" />
                           View
                         </Link>
+
+                        <button
+                          type="button"
+                          onClick={() => handleToggleStoryStatus(story)}
+                          className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                        >
+                          {story.status === 'published' ? 'Move to Draft' : 'Publish'}
+                        </button>
 
                         <button
                           type="button"

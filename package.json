@@ -8,13 +8,14 @@
     "dev": "concurrently -k -n api,web -c cyan,green \"node --watch server/index.js\" \"node scripts/build.mjs --watch\"",
     "build": "node scripts/build.mjs",
     "start": "node server/index.js",
+    "publish-data": "node scripts/publish-data.mjs",
     "lint": "tsc --noEmit"
   },
   "dependencies": {
     "cors": "^2.8.6",
     "express": "^5.1.0",
     "lucide-react": "^0.511.0",
-    "mongodb": "^8.0.0",
+    "mongodb": "^6.22.0",
     "multer": "^2.0.0",
     "react": "^19.1.0",
     "react-dom": "^19.1.0",

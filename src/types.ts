@@ -68,6 +68,17 @@ export interface VisitorSuggestion {
   submittedBy: string;
   status: 'new' | 'reviewed';
   createdAt: string;
+  updatedAt?: string;
 }
+
+export interface StorageHealth {
+  ok: boolean;
+  storage: 'mongodb' | 'disk' | 'github-json' | 'local-json' | 'ephemeral-json' | string;
+  persistent: boolean;
+  label: string;
+  canPublishGit?: boolean;
+  hasUnpublishedStoryChanges?: boolean;
+}
+
 
 

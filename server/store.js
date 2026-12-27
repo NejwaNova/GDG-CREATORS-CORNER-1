@@ -9,6 +9,11 @@ import {
   isMongoEnabled,
   stripMongoId,
 } from './mongo.js';
+import {
+  isGitHubSyncEnabled,
+  queueGitHubSync,
+  syncLocalFileFromGitHub,
+} from './githubSync.js';
 
 function getDataDir() {
   const custom = String(process.env.DATA_DIR || '').trim();
@@ -46,6 +51,48 @@ export function ensureStorage() {
   }
 }
 
+export function getStorageInfo() {
+  if (isMongoEnabled()) {
+    return {
+      storage: 'mongodb',
+      persistent: true,
+      label: 'MongoDB (persistent)',
+    };
+  }
+  if (String(process.env.DATA_DIR || '').trim()) {
+    return {
+      storage: 'disk',
+      persistent: true,
+      label: 'Persistent disk JSON',
+    };
+  }
+  if (isGitHubSyncEnabled()) {
+    return {
+      storage: 'github-json',
+      persistent: true,
+      label: 'GitHub-synced JSON (persistent)',
+    };
+  }
+  const isHostedEphemeral =
+    Boolean(process.env.RENDER) ||
+    Boolean(process.env.RENDER_SERVICE_ID) ||
+    Boolean(process.env.RAILWAY_ENVIRONMENT) ||
+    Boolean(process.env.FLY_APP_NAME) ||
+    process.env.NODE_ENV === 'production';
+  if (isHostedEphemeral) {
+    return {
+      storage: 'ephemeral-json',
+      persistent: false,
+      label: 'Temporary container JSON (resets on sleep/restart)',
+    };
+  }
+  return {
+    storage: 'local-json',
+    persistent: true,
+    label: 'Local JSON files (data/stories.json)',
+  };
+}
+
 export async function initStorage() {
   if (isMongoEnabled()) {
     const localStories = readBundledSeedStories();
@@ -55,7 +102,12 @@ export async function initStorage() {
   }
 
   ensureStorage();
-  return 'json';
+  if (isGitHubSyncEnabled()) {
+    await syncLocalFileFromGitHub(getStoriesFile(), 'data/stories.json');
+    await syncLocalFileFromGitHub(getSuggestionsFile(), 'data/suggestions.json');
+    return 'github-json';
+  }
+  return getStorageInfo().storage;
 }
 
 function atomicWriteJson(filePath, data) {
@@ -153,6 +205,11 @@ export async function createStoryRecord(story) {
     const stories = readStories();
     stories.push(story);
     writeStories(stories);
+    await queueGitHubSync(
+      'data/stories.json',
+      stories,
+      `Add story: ${story.guestName} (Week ${story.weekNumber})`
+    );
     return story;
   }
 
@@ -168,6 +225,11 @@ export async function updateStoryRecord(id, story) {
     if (index === -1) return null;
     stories[index] = story;
     writeStories(stories);
+    await queueGitHubSync(
+      'data/stories.json',
+      stories,
+      `Update story: ${story.guestName} (${story.status})`
+    );
     return story;
   }
 
@@ -187,6 +249,11 @@ export async function deleteStoryRecord(id) {
     if (!target) return null;
     const remaining = stories.filter((s) => s.id !== id);
     writeStories(remaining);
+    await queueGitHubSync(
+      'data/stories.json',
+      remaining,
+      `Delete story: ${target.guestName}`
+    );
     return { target, remaining };
   }
 
@@ -356,6 +423,11 @@ export async function createSuggestionRecord(suggestion) {
     const suggestions = readSuggestions();
     suggestions.unshift(suggestion);
     writeSuggestions(suggestions);
+    await queueGitHubSync(
+      'data/suggestions.json',
+      suggestions,
+      `Add visitor ${suggestion.type} suggestion`
+    ).catch((err) => console.warn('GitHub suggestion sync skipped:', err?.message || err));
     return suggestion;
   }
 
@@ -369,8 +441,17 @@ export async function updateSuggestionStatusRecord(id, nextStatus) {
     const suggestions = readSuggestions();
     const idx = suggestions.findIndex((s) => s.id === id);
     if (idx === -1) return null;
-    suggestions[idx] = { ...suggestions[idx], status: nextStatus };
+    suggestions[idx] = {
+      ...suggestions[idx],
+      status: nextStatus,
+      updatedAt: new Date().toISOString(),
+    };
     writeSuggestions(suggestions);
+    await queueGitHubSync(
+      'data/suggestions.json',
+      suggestions,
+      `Update suggestion status: ${nextStatus}`
+    );
     return suggestions[idx];
   }
 
@@ -379,11 +460,107 @@ export async function updateSuggestionStatusRecord(id, nextStatus) {
     .collection('suggestions')
     .findOneAndUpdate(
       { _id: id },
-      { $set: { status: nextStatus } },
+      { $set: { status: nextStatus, updatedAt: new Date().toISOString() } },
       { returnDocument: 'after' }
     );
 
   return stripMongoId(updated);
+}
+
+export function sanitizeStoryRecord(raw, existingStories = []) {
+  const id = String(raw?.id || '').trim();
+  if (!/^[\w-]{4,80}$/.test(id)) {
+    return { error: 'Invalid story id.' };
+  }
+
+  const result = sanitizeStoryInput(raw, existingStories, id);
+  if (result.error) return result;
+
+  const createdAt = String(raw?.createdAt || new Date().toISOString());
+  const updatedAt = String(raw?.updatedAt || createdAt);
+  return {
+    data: {
+      id,
+      ...result.data,
+      createdAt,
+      updatedAt,
+    },
+  };
+}
+
+export function sanitizeSuggestionRecord(raw) {
+  const id = String(raw?.id || '').trim();
+  if (!/^[\w-]{4,80}$/.test(id)) {
+    return { error: 'Invalid suggestion id.' };
+  }
+
+  const result = sanitizeSuggestionInput({ ...raw, status: undefined });
+  if (result.error) return result;
+
+  const createdAt = String(raw?.createdAt || new Date().toISOString());
+  const updatedAt = String(raw?.updatedAt || createdAt);
+  return {
+    data: {
+      id,
+      ...result.data,
+      status: raw?.status === 'reviewed' ? 'reviewed' : 'new',
+      createdAt,
+      updatedAt,
+    },
+  };
+}
+
+function mergeSuggestions(existing, incoming, removedSuggestionIds) {
+  const removed = new Set(removedSuggestionIds);
+  const byId = new Map(
+    existing.filter((item) => item?.id && !removed.has(item.id)).map((item) => [item.id, item])
+  );
+  for (const item of incoming) {
+    if (!removed.has(item.id)) byId.set(item.id, item);
+  }
+  return [...byId.values()];
+}
+
+export async function replaceArchiveRecords(stories, suggestions, removedSuggestionIds = []) {
+  const removed = removedSuggestionIds.map((id) => String(id));
+
+  if (!isMongoEnabled()) {
+    const mergedSuggestions = mergeSuggestions(readSuggestions(), suggestions, removed);
+    writeStories(stories);
+    writeSuggestions(mergedSuggestions);
+    await queueGitHubSync(
+      'data/stories.json',
+      stories,
+      `Sync archive (${stories.length} stories)`
+    );
+    await queueGitHubSync(
+      'data/suggestions.json',
+      mergedSuggestions,
+      `Sync suggestions (${mergedSuggestions.length} items)`
+    );
+    return;
+  }
+
+  const db = await getDb();
+  const storiesCol = db.collection('stories');
+  const suggestionsCol = db.collection('suggestions');
+
+  await storiesCol.deleteMany({});
+  if (stories.length > 0) {
+    await storiesCol.insertMany(
+      stories.map((story) => ({ _id: story.id, ...story })),
+      { ordered: true }
+    );
+  }
+
+  if (removed.length > 0) {
+    await suggestionsCol.deleteMany({ _id: { $in: removed } });
+  }
+
+  for (const item of suggestions) {
+    if (removed.includes(item.id)) continue;
+    await suggestionsCol.replaceOne({ _id: item.id }, { _id: item.id, ...item }, { upsert: true });
+  }
 }
 
 export async function deleteSuggestionRecord(id) {
@@ -391,7 +568,13 @@ export async function deleteSuggestionRecord(id) {
     const suggestions = readSuggestions();
     const exists = suggestions.some((s) => s.id === id);
     if (!exists) return false;
-    writeSuggestions(suggestions.filter((s) => s.id !== id));
+    const next = suggestions.filter((s) => s.id !== id);
+    writeSuggestions(next);
+    await queueGitHubSync(
+      'data/suggestions.json',
+      next,
+      'Delete visitor suggestion'
+    );
     return true;
   }
 

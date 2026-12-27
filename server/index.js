@@ -17,12 +17,16 @@ import {
   deleteImageIfUnused,
   deleteStoryRecord,
   deleteSuggestionRecord,
+  getStorageInfo,
   getUploadsDir,
   initStorage,
   listStories,
   listSuggestions,
+  replaceArchiveRecords,
   sanitizeStoryInput,
+  sanitizeStoryRecord,
   sanitizeSuggestionInput,
+  sanitizeSuggestionRecord,
   updateStoryRecord,
   updateSuggestionStatusRecord,
 } from './store.js';
@@ -31,6 +35,7 @@ import {
   isMongoEnabled,
   saveUploadToMongo,
 } from './mongo.js';
+import { getGitPublishStatus, publishLocalDataToGit } from './gitPublish.js';
 import { THEMES } from './seed.js';
 
 try {
@@ -46,7 +51,7 @@ const USE_MONGO = isMongoEnabled();
 const app = express();
 const PORT = Number(process.env.PORT || 3001);
 
-app.use(express.json({ limit: '2mb' }));
+app.use(express.json({ limit: '15mb' }));
 
 // Serve uploaded guest profile images (MongoDB first when enabled, then local disk)
 app.get('/uploads/:filename', async (req, res, next) => {
@@ -103,11 +108,36 @@ const upload = multer({
 });
 
 // --- Health & Auth routes ---
-app.get('/api/health', (_req, res) => {
+app.get('/api/health', async (_req, res) => {
+  const info = getStorageInfo();
+  const gitStatus =
+    info.storage === 'local-json' ? await getGitPublishStatus() : null;
   res.json({
     ok: true,
-    storage: USE_MONGO ? 'mongodb' : 'json',
+    ...info,
+    canPublishGit: Boolean(gitStatus?.gitAvailable),
+    hasUnpublishedStoryChanges: Boolean(
+      gitStatus && (gitStatus.hasStoryChanges || gitStatus.aheadCount > 0)
+    ),
   });
+});
+
+app.post('/api/admin/publish-git', requireAdmin, async (_req, res) => {
+  const info = getStorageInfo();
+  if (info.storage !== 'local-json') {
+    return res.status(400).json({
+      error:
+        'Direct git push is only available when running locally on your computer.',
+    });
+  }
+  try {
+    const result = await publishLocalDataToGit();
+    res.json(result);
+  } catch (err) {
+    res.status(500).json({
+      error: err instanceof Error ? err.message : 'Git publish failed.',
+    });
+  }
 });
 
 app.get('/api/auth/me', (req, res) => {
@@ -120,7 +150,7 @@ app.post('/api/auth/login', (req, res) => {
     return res.status(401).json({ error: 'Invalid admin password.' });
   }
   const token = createSessionToken();
-  setSessionCookie(res, token);
+  setSessionCookie(res, token, req);
   res.json({ authenticated: true });
 });
 
@@ -134,9 +164,20 @@ app.get('/api/themes', (_req, res) => {
   res.json({ themes: THEMES });
 });
 
+function latestContentStamp(items) {
+  let latest = '';
+  for (const item of items) {
+    const stamp = String(item?.updatedAt || item?.createdAt || '');
+    if (stamp > latest) latest = stamp;
+  }
+  return latest;
+}
+
 app.get('/api/stories', async (req, res) => {
   const { theme, q } = req.query;
-  let stories = (await listStories()).filter((s) => s.status === 'published');
+  const allStories = await listStories();
+  const latestUpdate = latestContentStamp(allStories);
+  let stories = allStories.filter((s) => s.status === 'published');
 
   if (theme && theme !== 'all') {
     stories = stories.filter((s) => s.theme === theme);
@@ -155,7 +196,7 @@ app.get('/api/stories', async (req, res) => {
   }
 
   stories.sort((a, b) => b.weekNumber - a.weekNumber || b.publishedAt.localeCompare(a.publishedAt));
-  res.json({ stories });
+  res.json({ stories, latestUpdate });
 });
 
 app.get('/api/stories/:slug', async (req, res) => {
@@ -165,7 +206,10 @@ app.get('/api/stories/:slug', async (req, res) => {
     (s) => s.slug === req.params.slug && (s.status === 'published' || authed)
   );
   if (!story) {
-    return res.status(404).json({ error: 'Story not found.' });
+    return res.status(404).json({
+      error: 'Story not found.',
+      latestUpdate: latestContentStamp(stories),
+    });
   }
 
   const published = stories
@@ -175,7 +219,12 @@ app.get('/api/stories/:slug', async (req, res) => {
   const prevStory = idx > 0 ? { slug: published[idx - 1].slug, guestName: published[idx - 1].guestName, weekNumber: published[idx - 1].weekNumber } : null;
   const nextStory = idx !== -1 && idx < published.length - 1 ? { slug: published[idx + 1].slug, guestName: published[idx + 1].guestName, weekNumber: published[idx + 1].weekNumber } : null;
 
-  res.json({ story, prevStory, nextStory });
+  res.json({
+    story,
+    prevStory,
+    nextStory,
+    latestUpdate: latestContentStamp(stories),
+  });
 });
 
 // Public visitor suggestions (recommend a creator / suggest questions)
@@ -215,6 +264,46 @@ app.delete('/api/admin/suggestions/:id', requireAdmin, async (req, res) => {
     return res.status(404).json({ error: 'Suggestion not found.' });
   }
   res.json({ deleted: true });
+});
+
+app.put('/api/admin/archive', requireAdmin, async (req, res) => {
+  const rawStories = Array.isArray(req.body?.stories) ? req.body.stories : null;
+  const rawSuggestions = Array.isArray(req.body?.suggestions) ? req.body.suggestions : null;
+  const removedSuggestionIds = Array.isArray(req.body?.removedSuggestionIds)
+    ? req.body.removedSuggestionIds.map((id) => String(id)).slice(0, 500)
+    : [];
+  if (!rawStories || !rawSuggestions) {
+    return res.status(400).json({ error: 'Stories and suggestions are required.' });
+  }
+  if (rawStories.length > 200 || rawSuggestions.length > 500) {
+    return res.status(400).json({ error: 'Archive is too large to restore.' });
+  }
+
+  const stories = [];
+  for (const raw of rawStories) {
+    const result = sanitizeStoryRecord(raw, stories);
+    if (result.error) {
+      return res.status(400).json({ error: result.error });
+    }
+    stories.push(result.data);
+  }
+
+  const suggestions = [];
+  for (const raw of rawSuggestions) {
+    const result = sanitizeSuggestionRecord(raw);
+    if (result.error) {
+      return res.status(400).json({ error: result.error });
+    }
+    suggestions.push(result.data);
+  }
+
+  await replaceArchiveRecords(stories, suggestions, removedSuggestionIds);
+  res.json({
+    restored: true,
+    stories,
+    suggestions,
+    latestUpdate: latestContentStamp([...stories, ...suggestions]),
+  });
 });
 
 app.get('/api/admin/stories', requireAdmin, async (_req, res) => {
@@ -335,13 +424,10 @@ app.use((err, _req, res, _next) => {
 });
 
 async function start() {
-  const mode = await initStorage();
+  await initStorage();
+  const info = getStorageInfo();
   app.listen(PORT, '0.0.0.0', () => {
-    const label =
-      mode === 'mongodb'
-        ? 'MongoDB (persistent)'
-        : 'JSON files (persistent only with DATA_DIR disk)';
-    console.log(`GDG AASTU Creator's Corner server listening on http://localhost:${PORT} [${label}]`);
+    console.log(`GDG AASTU Creator's Corner server listening on http://localhost:${PORT} [${info.label}]`);
   });
 }
 
